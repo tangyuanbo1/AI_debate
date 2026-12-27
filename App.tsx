@@ -19,7 +19,7 @@ declare global {
 /** 用户已确认过语音说明弹窗后写入，避免每次点麦克风都弹窗 */
 const MIC_CONSENT_STORAGE_KEY = 'ai_debate_mic_consent_v1';
 
-const App: React.FC<{ username: string; logout: () => void }> = ({ username, logout }) => {
+const App: React.FC = () => {
   type Language = 'zh-CN' | 'en-US';
   const [lang, setLang] = useState<Language>(() => {
     const saved = window.localStorage.getItem('lang');
@@ -1488,12 +1488,6 @@ const App: React.FC<{ username: string; logout: () => void }> = ({ username, log
     return (
       <div className="min-h-screen flex flex-col items-center justify-center px-4 py-6 sm:p-6 bg-slate-900 text-white font-lexend">
         <div className="max-w-2xl w-full space-y-6 sm:space-y-8 bg-slate-800 p-5 sm:p-10 rounded-3xl shadow-2xl border border-slate-700">
-          <div className="flex items-center justify-end gap-3 text-sm text-slate-300">
-            <span className="truncate">{username}</span>
-            <button type="button" onClick={logout} className="shrink-0 text-blue-300 hover:text-blue-100">
-              {lang === 'zh-CN' ? '退出登录' : 'Sign out'}
-            </button>
-          </div>
           <div className="text-center space-y-4">
             <p className="text-xs sm:text-sm text-slate-500 tracking-wide font-medium">
               {t('appBrandBanner')}
@@ -1967,9 +1961,6 @@ const App: React.FC<{ username: string; logout: () => void }> = ({ username, log
               <button type="button" onClick={() => setLang('zh-CN')} className={`px-2 py-1 rounded text-xs font-bold ${lang === 'zh-CN' ? 'bg-slate-600 text-white' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'}`}>中文</button>
               <button type="button" onClick={() => setLang('en-US')} className={`px-2 py-1 rounded text-xs font-bold ${lang === 'en-US' ? 'bg-slate-600 text-white' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'}`}>EN</button>
             </div>
-            <button type="button" onClick={logout} className="text-xs text-blue-300 hover:text-white" title={username}>
-              {lang === 'zh-CN' ? '退出' : 'Sign out'}
-            </button>
             <div className="text-right hidden sm:block">
                 <div className="text-[10px] text-slate-500 uppercase font-bold">{t('status')}</div>
                 <div className="text-sm font-bold text-emerald-400 flex items-center gap-1">

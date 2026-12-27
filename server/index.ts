@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url';
-import { installAuth } from './auth.js';
+import { installRequestGuards } from './requestGuards.js';
 import { metered, QuotaExceeded } from './limits.js';
 import { synthesize } from './speech.js';
 import express from 'express';
@@ -42,7 +42,7 @@ import {
 } from './debates/store.js';
 
 export const app = express();
-installAuth(app);
+installRequestGuards(app);
 // 辩论存档/判决可能包含较长文本，适当放宽 JSON 体积上限
 app.use(express.json({ limit: '5mb' }));
 

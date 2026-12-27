@@ -1,11 +1,9 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 
 const root = mkdtempSync(path.join(tmpdir(), 'debate-test-'));
 Object.assign(process.env, {
@@ -20,7 +18,6 @@ Object.assign(process.env, {
 });
 const { app } = await import('../server/dist/index.js');
 const { db } = await import('../server/dist/database.js');
-const { saveAccount } = await import('../server/dist/password.js');
 const { runLimited, QuotaExceeded } = await import('../server/dist/limits.js');
 const server = app.listen(0, '127.0.0.1');
 await once(server, 'listening');
@@ -59,80 +56,49 @@ function api(route, cookie = '', body, headers = {}) {
     body: JSON.stringify(body),
   });
 }
-async function login(username) {
-  const password = randomBytes(18).toString('hex');
-  await saveAccount(username, password);
-  const result = await api('auth/login', '', { username, password });
-  assert.equal(result.status, 200);
-  const setCookie = result.headers.get('set-cookie');
-  for (const flag of ['__Host-debate=', 'HttpOnly', 'Secure', 'SameSite=Strict']) assert.ok(setCookie.includes(flag));
-  return setCookie.split(';')[0];
-}
-
-test('所有业务请求在模型与上传处理前验证登录', async () => {
-  for (const path of ['debate/stream', 'judge', 'judge/stream', 'tts', 'free-debate/choose-target', 'kb/upload', 'kb/docs/123/ocr/start']) {
-    assert.equal((await api(path, '', {})).status, 401);
-  }
-  for (const path of ['debates', 'kb/docs', 'health']) assert.equal((await api(path)).status, 401);
+test('业务请求无需应用账号，但仍受同源和 HTTPS 防护', async () => {
+  for (const path of ['debates', 'kb/docs', 'health']) assert.notEqual((await api(path)).status, 401);
+  assert.equal((await api('auth/session')).status, 404);
   assert.equal(speechCalls + textCalls, 0);
 });
 
-test('登录、会话、同源校验、退出和重置', async () => {
-  const cookie = await login('teacher');
-  const status = await api('auth/session', cookie);
-  assert.deepEqual(await status.json(), { username: 'teacher' });
-  assert.equal((await api('health', cookie, undefined, { 'X-Debate-Request': '' })).status, 403);
-  assert.equal((await api('health', cookie, undefined, { 'X-Forwarded-Proto': 'http' })).status, 403);
-  assert.equal((await api('auth/logout', cookie, {})).status, 204);
-  assert.equal((await api('auth/session', cookie)).status, 401);
-  const second = await login('second');
-  await saveAccount('second', randomBytes(20).toString('hex'), true);
-  assert.equal((await api('auth/session', second)).status, 401);
+test('同源和 HTTPS 防护仍然生效', async () => {
+  assert.equal((await api('health', '', undefined, { 'X-Debate-Request': '' })).status, 403);
+  assert.equal((await api('health', '', undefined, { 'X-Forwarded-Proto': 'http' })).status, 403);
 });
 
-test('相同语音合并并缓存，不同音色或不同账号隔离，失败会有限重试', async () => {
-  const a = await login('voice');
-  const b = await login('other');
-  const speak = (text, speakerId = 'a1', cookie = a) => api('tts', cookie, { text, speakerId, lang: 'zh-CN' });
+test('相同语音合并并缓存，不同音色隔离，失败会有限重试', async () => {
+  const speak = (text, speakerId = 'a1') => api('tts', '', { text, speakerId, lang: 'zh-CN' });
   const both = await Promise.all([speak('你好'), speak('你好')]);
   for (const res of both) assert.equal(await res.text(), 'audio');
   assert.equal((await speak('你好')).status, 200);
   assert.equal(speechCalls, 1);
   assert.equal(downloads, 1);
   assert.equal((await speak('你好', 'a2')).status, 200);
-  assert.equal((await speak('你好', 'a1', b)).status, 200);
+  assert.equal((await speak('你好', 'a1')).status, 200);
   assert.equal((await speak('fail')).status, 502);
-  assert.equal(speechCalls, 6);
+  assert.equal(speechCalls, 5);
   assert.equal((await speak('x'.repeat(501))).status, 400);
   assert.equal((await speak('last')).status, 200);
   assert.equal((await speak('over quota')).status, 429);
-  assert.equal(speechCalls, 7);
+  assert.equal(speechCalls, 6);
 });
 
-test('开启知识库预留三次额度，流式与普通文本共用限额，全站额度跨账号生效', async () => {
-  const a = await login('author');
-  const b = await login('writer');
-  const c = await login('reader');
+test('开启知识库预留三次额度，流式与普通文本共用限额', async () => {
   const payload = { topic: '课堂', history: [], role: '1st', side: 'CON', candidates: ['teacher'] };
-  const judge = await api('judge', a, { ...payload, kb: { enabled: true } });
+  const judge = await api('judge', '', { ...payload, kb: { enabled: true } });
   assert.equal(judge.status, 200);
   assert.equal(textCalls, 3);
   for (const route of ['debate/stream', 'judge/stream']) {
-    const response = await api(route, a, payload);
+    const response = await api(route, '', payload);
     assert.match(await response.text(), /sample/);
   }
-  const limited = await api('free-debate/choose-target', a, payload);
+  const limited = await api('free-debate/choose-target', '', payload);
   assert.equal(limited.status, 429);
   assert.equal(limited.headers.get('retry-after'), '60');
   assert.equal(textCalls, 5);
-  assert.equal((await api('free-debate/choose-target', b, payload)).status, 200);
-  assert.equal((await api('judge', c, payload)).status, 200);
-  assert.equal((await api('judge', b, payload)).status, 429);
-  assert.equal(textCalls, 7);
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e',
-    "import {runLimited,QuotaExceeded} from './server/dist/limits.js'; try {await runLimited('reader','text',1,async()=>{});process.exitCode=1} catch(e){if(!(e instanceof QuotaExceeded)) throw e}"],
-    { encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal((await api('judge', '', payload)).status, 429);
+  assert.equal(textCalls, 5);
 });
 
 test('并发控制覆盖异步等待，OCR 限额独立', async () => {
@@ -144,9 +110,6 @@ test('并发控制覆盖异步等待，OCR 限额独立', async () => {
   await assert.rejects(runLimited('student', 'ocr', 1, async () => {}), /今日/);
 });
 
-test('登录频率限制', async () => {
-  for (let i = 0; i < 8; i++) {
-    assert.equal((await api('auth/login', '', {})).status, 401);
-  }
-  assert.equal((await api('auth/login', '', {})).status, 429);
+test('不提供应用账号登录接口', async () => {
+  assert.equal((await api('auth/login', '', {})).status, 404);
 });

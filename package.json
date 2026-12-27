@@ -13,7 +13,6 @@
     "server": "tsx server/index.ts",
     "server:build": "tsc -p server/tsconfig.json",
     "server:start": "node server/dist/index.js",
-    "account": "node server/dist/account.js",
     "test": "npm run server:build && node --test tests/*.test.mjs",
     "start": "node server/dist/index.js"
   },

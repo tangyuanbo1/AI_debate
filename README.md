@@ -9,11 +9,10 @@ React、Vite、Express 和 Node.js 24。生产部署请阅读 [新服务器部�
 ```sh
 npm ci --ignore-scripts
 npm run server:build
-npm run account -- add teacher
 npm run dev
 ```
 
-在交互终端保存生成的密码，用浏览器打开 http://127.0.0.1:3001 登录。开发模式只允许本机使用，后端监听 127.0.0.1:8787。没有内置账号或线上注册入口。
+用浏览器打开 http://127.0.0.1:3001。开发模式只允许本机使用，后端监听 127.0.0.1:8787。课堂不设置应用账号密码。
 
 模型凭证从进程环境变量读取，也可以用 `DEBATE_SECRETS_FILE` 指向独立 JSON 文件。未指定文件时兼容 `server/secrets.json`。不要复用曾部署在可疑主机上的密钥。只复制 .env 文件不会自动加载配置。
 
@@ -30,4 +29,4 @@ python deploy/package.py
 
 ## 数据与权限
 
-默认业务目录为 `server/data`，默认账号和额度目录为 `server/private`。线上建议使用独立的持久化目录。所有账号共用同一间课堂的知识库和辩论存档，具有相同的查看、上传、修改和删除权限。只应给可信的课堂操作者开账号。
+默认业务目录为 `server/data`，默认额度目录为 `server/private`。线上建议使用独立的持久化目录。公开课堂的知识库和辩论存档由所有访问者共用，调用额度按来源地址统计。

@@ -13,8 +13,8 @@ for ext in ("css", "js"):
     files.append(asset.relative_to(root).as_posix())
 
 modules = [
-    "account", "auth", "config", "database", "dashscope", "index", "ipv4Fetch",
-    "limits", "password", "paths", "speech", "debates/store", "kb/decision",
+    "config", "database", "dashscope", "index", "ipv4Fetch", "limits",
+    "paths", "requestGuards", "speech", "debates/store", "kb/decision",
     "kb/grepRetrieval", "kb/keyword", "kb/llmKeyword", "kb/store", "ocr/paddleOcrClient",
 ]
 files.extend(f"server/dist/{name}.js" for name in modules)
