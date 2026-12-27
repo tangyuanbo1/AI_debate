@@ -6,6 +6,7 @@ import remarkGfm from 'remark-gfm';
 import { STUDENT_TEAM, AI_TEAM, DEBATE_SEQUENCE } from './constants';
 import { DebateSession, Argument, DebateSide } from './types';
 import { generateDebateResponseStream, generateJudgeVerdictStream, transcribeAudio, synthesizeSpeech } from './services/qwenService';
+import { apiFetch } from './services/api';
 import DebaterCard from './components/DebaterCard';
 
 declare global {
@@ -18,7 +19,7 @@ declare global {
 /** 用户已确认过语音说明弹窗后写入，避免每次点麦克风都弹窗 */
 const MIC_CONSENT_STORAGE_KEY = 'ai_debate_mic_consent_v1';
 
-const App: React.FC = () => {
+const App: React.FC<{ username: string; logout: () => void }> = ({ username, logout }) => {
   type Language = 'zh-CN' | 'en-US';
   const [lang, setLang] = useState<Language>(() => {
     const saved = window.localStorage.getItem('lang');
@@ -343,7 +344,7 @@ const App: React.FC = () => {
 
   const refreshKbDocs = async () => {
     try {
-      const resp = await fetch('/api/kb/docs');
+      const resp = await apiFetch('/api/kb/docs');
       const json = (await resp.json()) as { docs?: any[] };
       setKbDocs(Array.isArray(json.docs) ? json.docs : []);
     } catch {
@@ -369,7 +370,7 @@ const App: React.FC = () => {
 
   const refreshDebateDocs = async () => {
     try {
-      const resp = await fetch('/api/debates');
+      const resp = await apiFetch('/api/debates');
       const json = (await resp.json()) as { docs?: any[] };
       setDebateDocs(Array.isArray(json.docs) ? json.docs : []);
     } catch {
@@ -378,7 +379,7 @@ const App: React.FC = () => {
   };
 
   const fetchDebateMarkdown = async (debateId: string) => {
-    const resp = await fetch(`/api/debates/${debateId}/markdown`);
+    const resp = await apiFetch(`/api/debates/${debateId}/markdown`);
     if (!resp.ok) {
       const detail = await resp.text().catch(() => '');
       throw new Error(`Load failed: ${resp.status} ${detail}`);
@@ -399,7 +400,7 @@ const App: React.FC = () => {
   };
 
   const deleteDebateDoc = async (debateId: string) => {
-    const resp = await fetch(`/api/debates/${debateId}`, { method: 'DELETE' });
+    const resp = await apiFetch(`/api/debates/${debateId}`, { method: 'DELETE' });
     if (!resp.ok) {
       const detail = await resp.text().catch(() => '');
       throw new Error(`Delete failed: ${resp.status} ${detail}`);
@@ -430,7 +431,7 @@ const App: React.FC = () => {
   };
 
   const startPdfOcr = async (docId: string) => {
-    const resp = await fetch(`/api/kb/docs/${docId}/ocr/start`, { method: 'POST' });
+    const resp = await apiFetch(`/api/kb/docs/${docId}/ocr/start`, { method: 'POST' });
     if (!resp.ok) {
       const detail = await resp.text().catch(() => '');
       throw new Error(`OCR start failed: ${resp.status} ${detail}`);
@@ -441,7 +442,7 @@ const App: React.FC = () => {
   };
 
   const pollPdfOcr = async (docId: string) => {
-    const resp = await fetch(`/api/kb/docs/${docId}/ocr/status`);
+    const resp = await apiFetch(`/api/kb/docs/${docId}/ocr/status`);
     if (!resp.ok) {
       const detail = await resp.text().catch(() => '');
       throw new Error(`OCR status failed: ${resp.status} ${detail}`);
@@ -452,7 +453,7 @@ const App: React.FC = () => {
   };
 
   const resetPdfOcr = async (docId: string) => {
-    const resp = await fetch(`/api/kb/docs/${docId}/ocr/reset`, { method: 'POST' });
+    const resp = await apiFetch(`/api/kb/docs/${docId}/ocr/reset`, { method: 'POST' });
     if (!resp.ok) {
       const detail = await resp.text().catch(() => '');
       throw new Error(`OCR reset failed: ${resp.status} ${detail}`);
@@ -461,7 +462,7 @@ const App: React.FC = () => {
   };
 
   const deleteKbDoc = async (docId: string) => {
-    const resp = await fetch(`/api/kb/docs/${docId}`, { method: 'DELETE' });
+    const resp = await apiFetch(`/api/kb/docs/${docId}`, { method: 'DELETE' });
     if (!resp.ok) {
       const detail = await resp.text().catch(() => '');
       throw new Error(`Delete failed: ${resp.status} ${detail}`);
@@ -473,7 +474,7 @@ const App: React.FC = () => {
   const uploadKbFile = async (file: File) => {
     const form = new FormData();
     form.append('file', file);
-    const resp = await fetch('/api/kb/upload', { method: 'POST', body: form });
+    const resp = await apiFetch('/api/kb/upload', { method: 'POST', body: form });
     if (!resp.ok) {
       const detail = await resp.text().catch(() => '');
       throw new Error(`Upload failed: ${resp.status} ${detail}`);
@@ -482,6 +483,7 @@ const App: React.FC = () => {
   };
   const [inputText, setInputText] = useState('');
   const [isAiThinking, setIsAiThinking] = useState(false);
+  const [turnError, setTurnError] = useState('');
   /** 流式生成前：用于头像区「思考中」与高亮 */
   const [thinkingAiSpeakerId, setThinkingAiSpeakerId] = useState<string | null>(null);
   /** 进入自由辩论后自动发起 AI 攻辩（仅一次 / 每场重置） */
@@ -506,8 +508,8 @@ const App: React.FC = () => {
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const ttsUrlRef = useRef<string | null>(null);
   const ttsQueueRef = useRef<{ argId: string; sentences: string[]; nextToPlay: number; speakerId?: string } | null>(null);
-  /** 句索引 → 该句 TTS 的 Promise（speakText 时并发预取整段，播放时直接 await） */
-  const ttsPrefetchRef = useRef<Map<number, Promise<string | null>>>(new Map());
+  const ttsController = useRef(new AbortController());
+  const ttsPrefetchRef = useRef<Map<number, Promise<Blob | null>>>(new Map());
   const ttsCancelledRef = useRef<boolean>(false);
   /** 服务端已要求略快语速；播放时再微调，过大易变调 */
   const apiTtsPlaybackRate = 1.12;
@@ -904,6 +906,7 @@ const App: React.FC = () => {
 
   const stopTtsPlayback = (savePaused = false) => {
     ttsCancelledRef.current = true;
+    ttsController.current.abort();
     ttsPrefetchRef.current.clear();
     if (ttsAudioRef.current) {
       ttsAudioRef.current.pause();
@@ -929,7 +932,12 @@ const App: React.FC = () => {
   };
 
   const splitSentences = (text: string): string[] => {
-    return text.split(/(?<=[。！？.!?])\s*/).filter((s) => s.trim() && /[。！？.!?]\s*$/.test(s.trim()));
+    // 保留末尾没有标点的片段：模型被 token 上限截断、或结尾是引号/破折号时，
+    // 旧的过滤会把最后一句整段丢掉不念。
+    return text
+      .split(/(?<=[。！？.!?])\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
   };
 
   /** 只预取后续少量句子，避免一次性并行十几路请求触发 DashScope 429 */
@@ -941,7 +949,7 @@ const App: React.FC = () => {
       const s = sentences[i];
       ttsPrefetchRef.current.set(
         i,
-        synthesizeSpeech(s, lang, { speakerId }).catch(() => null),
+        synthesizeSpeech(s, lang, { speakerId, signal: ttsController.current.signal }).catch(() => null),
       );
     }
   };
@@ -961,19 +969,11 @@ const App: React.FC = () => {
     }
     const idx = q.nextToPlay;
     prefetchTtsQueue(q.sentences, idx, q.speakerId);
-    const sentence = q.sentences[idx];
-    let url: string | null = null;
-    try {
-      if (ttsPrefetchRef.current.has(idx)) {
-        url = await ttsPrefetchRef.current.get(idx)!;
-        ttsPrefetchRef.current.delete(idx);
-      } else {
-        url = await synthesizeSpeech(sentence, lang, { speakerId: q.speakerId });
-      }
-    } catch {
-      url = null;
-    }
-    if (!url) {
+    const controller = ttsController.current;
+    const audioBlob = await ttsPrefetchRef.current.get(idx);
+    if (controller.signal.aborted || ttsQueueRef.current !== q) return;
+    ttsPrefetchRef.current.delete(idx);
+    if (!audioBlob) {
       const remaining = q.sentences.slice(q.nextToPlay);
       ttsQueueRef.current = null;
       ttsPrefetchRef.current.clear();
@@ -981,7 +981,7 @@ const App: React.FC = () => {
         setSpeakingArgId(q.argId);
         ttsBrowserPlayRef.current = { argId: q.argId, sentences: q.sentences, nextToPlay: q.nextToPlay, speakerId: q.speakerId };
         const playNextBrowser = (idx: number) => {
-          if (ttsCancelledRef.current) return;
+          if (controller.signal.aborted) return;
           if (idx >= remaining.length) {
             setSpeakingArgId(null);
             setTtsHighlightIndex(-1);
@@ -1008,31 +1008,21 @@ const App: React.FC = () => {
       return;
     }
     setTtsHighlightIndex(q.nextToPlay);
+    const url = URL.createObjectURL(audioBlob);
     const audio = new Audio(url);
     audio.playbackRate = apiTtsPlaybackRate;
     ttsAudioRef.current = audio;
     ttsUrlRef.current = url;
-    audio.onended = () => {
-      if (ttsCancelledRef.current) return;
-      if (ttsUrlRef.current) URL.revokeObjectURL(ttsUrlRef.current);
+    const advance = () => {
+      if (controller.signal.aborted || ttsAudioRef.current !== audio) return;
+      URL.revokeObjectURL(url);
       ttsUrlRef.current = null;
       ttsAudioRef.current = null;
-      if (ttsQueueRef.current) ttsQueueRef.current.nextToPlay += 1;
-      playNextInQueue();
+      q.nextToPlay += 1;
+      void playNextInQueue();
     };
-    audio.onerror = () => {
-      if (ttsCancelledRef.current) return;
-      if (ttsUrlRef.current) URL.revokeObjectURL(ttsUrlRef.current);
-      ttsUrlRef.current = null;
-      ttsAudioRef.current = null;
-      if (ttsQueueRef.current) ttsQueueRef.current.nextToPlay += 1;
-      playNextInQueue();
-    };
-    audio.play().catch(() => {
-      if (ttsCancelledRef.current) return;
-      if (ttsQueueRef.current) ttsQueueRef.current.nextToPlay += 1;
-      playNextInQueue();
-    });
+    audio.onended = audio.onerror = advance;
+    audio.play().catch(advance);
   };
 
   const speakText = async (
@@ -1043,14 +1033,16 @@ const App: React.FC = () => {
     if (!ttsEnabled) return;
     if (!text?.trim()) return;
     if (speakingArgId === argId) {
+      const complete = pendingTtsCompleteCallbackRef.current;
       stopTtsPlayback(true);
       setSpeakingArgId(null);
       setTtsHighlightIndex(-1);
-      pendingTtsCompleteCallbackRef.current = null;
+      complete?.();
       return;
     }
     const paused = ttsPausedRef.current?.argId === argId ? ttsPausedRef.current : null;
     stopTtsPlayback(false);
+    ttsController.current = new AbortController();
     ttsCancelledRef.current = false;
     ttsPrefetchRef.current.clear();
     pendingTtsCompleteCallbackRef.current = opts?.onPlaybackComplete ?? null;
@@ -1064,65 +1056,8 @@ const App: React.FC = () => {
 
     const sentences = paused ? paused.sentences : splitSentences(text);
     const startFrom = paused ? paused.nextToPlay : 0;
-    const onEnd = () => setSpeakingArgId((prev) => (prev === argId ? null : prev));
-
-    if (sentences.length > 0) {
-      ttsQueueRef.current = { argId, sentences, nextToPlay: startFrom, speakerId };
-      prefetchTtsQueue(sentences, startFrom, speakerId);
-      playNextInQueue();
-      return;
-    }
-
-    let url: string | null = null;
-    try {
-      url = await synthesizeSpeech(text, lang, { speakerId });
-    } catch {
-      url = null;
-    }
-    if (url) {
-      const audio = new Audio(url);
-      audio.playbackRate = apiTtsPlaybackRate;
-      ttsAudioRef.current = audio;
-      ttsUrlRef.current = url;
-      audio.onended = () => {
-        if (ttsUrlRef.current) URL.revokeObjectURL(ttsUrlRef.current);
-        ttsUrlRef.current = null;
-        ttsAudioRef.current = null;
-        onEnd();
-        fireTtsPlaybackComplete();
-      };
-      audio.onerror = () => {
-        if (ttsUrlRef.current) URL.revokeObjectURL(ttsUrlRef.current);
-        ttsUrlRef.current = null;
-        ttsAudioRef.current = null;
-        onEnd();
-        fireTtsPlaybackComplete();
-      };
-      audio.play().catch(() => {
-        onEnd();
-        fireTtsPlaybackComplete();
-      });
-      return;
-    }
-
-    const synth = window.speechSynthesis;
-    if (synth) {
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = lang;
-      u.rate = browserTtsUtteranceRate;
-      u.onend = () => {
-        onEnd();
-        fireTtsPlaybackComplete();
-      };
-      u.onerror = () => {
-        onEnd();
-        fireTtsPlaybackComplete();
-      };
-      synth.speak(u);
-    } else {
-      onEnd();
-      fireTtsPlaybackComplete();
-    }
+    ttsQueueRef.current = { argId, sentences, nextToPlay: startFrom, speakerId };
+    void playNextInQueue();
   };
 
   const currentStep = session.mode === 'structured' ? DEBATE_SEQUENCE[session.currentTurn] : null;
@@ -1302,7 +1237,7 @@ const App: React.FC = () => {
     let chosenHuman = human;
     if (autoAiTarget) {
       try {
-        const resp = await fetch('/api/free-debate/choose-target', {
+        const resp = await apiFetch('/api/free-debate/choose-target', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1343,6 +1278,7 @@ const App: React.FC = () => {
   }, [session.mode, session.isStarted, session.history.length]);
 
   const triggerAi = async (turnIndex: number, currentHistory: Argument[]) => {
+    setTurnError('');
     const step = DEBATE_SEQUENCE[turnIndex];
     setIsAiThinking(true);
     setThinkingAiSpeakerId(step.debater.id);
@@ -1441,6 +1377,8 @@ const App: React.FC = () => {
 
     } catch (error) {
       console.error("AI Generation Error", error);
+      setTurnError(error instanceof Error && !error.message.startsWith('API error:')
+        ? error.message : (lang === 'zh-CN' ? '本轮未能完成，请稍后重试' : 'Could not complete this turn. Try again later.'));
     } finally {
       setThinkingAiSpeakerId(null);
       setIsAiThinking(false);
@@ -1478,7 +1416,7 @@ const App: React.FC = () => {
     if (!judgeVerdict) return;
     setIsSavingDebate(true);
     try {
-      const resp = await fetch('/api/debates', {
+      const resp = await apiFetch('/api/debates', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1506,6 +1444,12 @@ const App: React.FC = () => {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center px-4 py-6 sm:p-6 bg-slate-900 text-white font-lexend">
         <div className="max-w-2xl w-full space-y-6 sm:space-y-8 bg-slate-800 p-5 sm:p-10 rounded-3xl shadow-2xl border border-slate-700">
+          <div className="flex items-center justify-end gap-3 text-sm text-slate-300">
+            <span className="truncate">{username}</span>
+            <button type="button" onClick={logout} className="shrink-0 text-blue-300 hover:text-blue-100">
+              {lang === 'zh-CN' ? '退出登录' : 'Sign out'}
+            </button>
+          </div>
           <div className="text-center space-y-4">
             <p className="text-xs sm:text-sm text-slate-500 tracking-wide font-medium">
               {t('appBrandBanner')}
@@ -1979,6 +1923,9 @@ const App: React.FC = () => {
               <button type="button" onClick={() => setLang('zh-CN')} className={`px-2 py-1 rounded text-xs font-bold ${lang === 'zh-CN' ? 'bg-slate-600 text-white' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'}`}>中文</button>
               <button type="button" onClick={() => setLang('en-US')} className={`px-2 py-1 rounded text-xs font-bold ${lang === 'en-US' ? 'bg-slate-600 text-white' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'}`}>EN</button>
             </div>
+            <button type="button" onClick={logout} className="text-xs text-blue-300 hover:text-white" title={username}>
+              {lang === 'zh-CN' ? '退出' : 'Sign out'}
+            </button>
             <div className="text-right hidden sm:block">
                 <div className="text-[10px] text-slate-500 uppercase font-bold">{t('status')}</div>
                 <div className="text-sm font-bold text-emerald-400 flex items-center gap-1">
@@ -2247,12 +2194,29 @@ const App: React.FC = () => {
 
                   <div className="flex items-center justify-end">
                     <label className="flex items-center gap-2 text-xs text-slate-300" title={lang === 'zh-CN' ? '阿里云情感语音播报，AI 回复自动朗读，读到哪里高亮哪里' : 'Alibaba emotional TTS, auto-read AI, highlight while reading'}>
-                      <input type="checkbox" checked={ttsEnabled} onChange={(e) => setTtsEnabled(e.target.checked)} />
+                      <input type="checkbox" checked={ttsEnabled} onChange={(e) => {
+                        setTtsEnabled(e.target.checked);
+                        if (!e.target.checked) {
+                          const complete = pendingTtsCompleteCallbackRef.current;
+                          stopTtsPlayback();
+                          setSpeakingArgId(null);
+                          setTtsHighlightIndex(-1);
+                          complete?.();
+                        }
+                      }} />
                       {t('tts')}
                     </label>
               </div>
 
-              {isStudentTurn ? (
+              {turnError && !isStudentTurn ? (
+                <div role="alert" className="rounded-xl bg-slate-800 p-4 text-center text-sm text-amber-200">
+                  <p>{turnError}</p>
+                  <button type="button" className="mt-3 rounded-lg bg-blue-600 px-4 py-2 text-white"
+                    onClick={() => void triggerAi(session.currentTurn, session.history)}>
+                    {lang === 'zh-CN' ? '重试本轮' : 'Retry turn'}
+                  </button>
+                </div>
+              ) : isStudentTurn ? (
                 <div className="flex flex-col sm:flex-row gap-4">
                   <div className="flex-1 relative">
                     <textarea

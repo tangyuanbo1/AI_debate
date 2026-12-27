@@ -1,7 +1,10 @@
-import cors from 'cors';
+import { pathToFileURL } from 'node:url';
+import { installAuth } from './auth.js';
+import { metered, QuotaExceeded } from './limits.js';
+import { synthesize } from './speech.js';
 import express from 'express';
-
-import { config as appConfig, getSecretsMeta } from './config.js';
+import { installIpv4Dispatcher } from './ipv4Fetch.js';
+import { config as appConfig } from './config.js';
 import {
   dashscopeTextGenUrl,
   extractTextFromDashScopePayload,
@@ -38,17 +41,36 @@ import {
   removeDebateDocMeta,
 } from './debates/store.js';
 
-const app = express();
-app.use(cors());
+export const app = express();
+installAuth(app);
 // 辩论存档/判决可能包含较长文本，适当放宽 JSON 体积上限
 app.use(express.json({ limit: '5mb' }));
 
 const PORT = appConfig.port;
+const validId = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{24}$/.test(value);
+for (const param of ['docId', 'debateId']) {
+  app.param(param, (_req, res, next, id) => {
+    if (!validId(id)) return res.status(400).json({ error: '无效编号' });
+    next();
+  });
+}
+app.use('/api', (req, res, next) => {
+  for (const ids of [req.body?.selectedDocIds, req.body?.kb?.selectedDocIds]) {
+    if (ids != null && (!Array.isArray(ids) || !ids.every(validId))) {
+      return res.status(400).json({ error: '无效文档编号' });
+    }
+  }
+  next();
+});
 
 // 上传落盘（避免 memoryStorage 导致大 PDF 直接 OOM/进程崩溃，从而出现 ERR_CONNECTION_RESET）
 const kbTmpDir = path.join(kbRootDir(), 'tmp');
 fsSync.mkdirSync(kbTmpDir, { recursive: true });
-const upload = multer({ dest: kbTmpDir, limits: { fileSize: globalConfig.kb.uploadMaxBytes } });
+const upload = multer({
+  dest: kbTmpDir,
+  limits: { fileSize: globalConfig.kb.uploadMaxBytes, files: 1, fields: 0 },
+  fileFilter: (_req, file, accept) => accept(null, /\.(pdf|md|markdown)$/i.test(file.originalname)),
+});
 
 type DebateArgument = {
   id: string;
@@ -85,7 +107,7 @@ function instructionForRole(role: string): string {
 function sseHeaders(res: express.Response) {
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Cache-Control', 'no-store, no-transform');
   res.setHeader('Connection', 'keep-alive');
 }
 
@@ -280,14 +302,7 @@ function buildRetrievalQueryForDebate(topic: string, role: string, history: Deba
   return `Topic: ${topic}\nYour role: ${role}\nFull debate so far (clipped if long):\n${clipped}\n\nNow respond to the latest opponent points and the overall debate.`;
 }
 
-app.get('/api/health', (_req, res) => {
-  res.json({
-    ok: true,
-    dashscopeKeyConfigured: Boolean(globalConfig.dashscopeApiKey),
-    kbRootDir: kbRootDir(),
-    secrets: getSecretsMeta(),
-  });
-});
+app.get('/api/health', (_req, res) => res.json({ ok: true }));
 
 // ---------------------- Debate Archive APIs (Markdown) ----------------------
 app.get('/api/debates', async (_req, res) => {
@@ -370,7 +385,6 @@ app.get('/api/kb/docs/:docId/debug', async (req, res) => {
 
     res.json({
       docId,
-      docDir,
       contentMd: {
         exists: Boolean(mdStat),
         bytes: mdStat?.size ?? 0,
@@ -444,16 +458,12 @@ app.post('/api/kb/upload', (req, res) => {
       await ensureKbDirs();
       const f = (req as any).file as Express.Multer.File | undefined;
       if (!f) {
-        res.status(400).json({ error: 'No file uploaded' });
+        res.status(400).json({ error: '请上传 PDF 或 Markdown 文件' });
         return;
       }
 
       const ext = path.extname(f.originalname).toLowerCase();
-      const type: KbDocType = ext === '.pdf' ? 'pdf' : ext === '.md' || ext === '.markdown' ? 'md' : 'md';
-      if (type !== 'md' && type !== 'pdf') {
-        res.status(400).json({ error: 'Unsupported file type. Only .md and .pdf supported.' });
-        return;
-      }
+      const type: KbDocType = ext === '.pdf' ? 'pdf' : 'md';
 
       // 处理中文文件名乱码：busboy/multer 在部分环境会把 header 参数当 latin1 解码
       const filenameUtf8 = Buffer.from(f.originalname, 'latin1').toString('utf8');
@@ -490,9 +500,9 @@ app.post('/api/kb/docs/:docId/convert', async (req, res) => {
   });
 });
 
-app.post('/api/kb/docs/:docId/ocr/start', async (req, res) => {
+app.post('/api/kb/docs/:docId/ocr/start', metered('ocr', async (req, res) => {
   try {
-    const { docId } = req.params;
+    const docId = String(req.params.docId);
     const m = await readManifest();
     const doc = m.docs.find((d) => d.docId === docId);
     if (!doc) {
@@ -505,6 +515,10 @@ app.post('/api/kb/docs/:docId/ocr/start', async (req, res) => {
     }
 
     const pdfPath = path.join(kbDocDir(docId), 'source.pdf');
+    if (doc.ocrJobId && doc.ocrState !== 'failed') {
+      res.json({ jobId: doc.ocrJobId });
+      return;
+    }
     const pdf = await fs.readFile(pdfPath);
 
     const started = await startOcrJobWithPdfBuffer({ filename: doc.filename, pdf });
@@ -520,7 +534,7 @@ app.post('/api/kb/docs/:docId/ocr/start', async (req, res) => {
     }
     res.status(500).json({ error: msg });
   }
-});
+}));
 
 app.get('/api/kb/docs/:docId/ocr/status', async (req, res) => {
   try {
@@ -566,7 +580,8 @@ app.get('/api/kb/docs/:docId/ocr/status', async (req, res) => {
           // markdown.images: path -> url
           for (const [imgPath, url] of Object.entries(p.images ?? {})) {
             const safeRel = imgPath.replaceAll('\\', '/');
-            const full = path.join(docDir, safeRel);
+            const full = path.resolve(docDir, safeRel);
+            if (!full.startsWith(path.resolve(docDir) + path.sep) || !/\.(png|jpg|jpeg|webp|gif)$/i.test(full)) continue;
             await fs.mkdir(path.dirname(full), { recursive: true });
             const imgResp = await fetch(url);
             if (imgResp.ok) {
@@ -629,7 +644,7 @@ app.post('/api/kb/search', async (req, res) => {
 // ----------------------------------------------------------------
 
 // 流式辩论发言：返回 SSE，data: {"text":"..."}（增量片段）
-app.post('/api/debate/stream', async (req, res) => {
+app.post('/api/debate/stream', metered('text', async (req, res) => {
   sseHeaders(res);
 
   try {
@@ -765,6 +780,7 @@ Write ONE coherent paragraph describing your reasoning route (readable; do NOT r
     ];
 
     const upstream = await fetch(dashscopeTextGenUrl(), {
+      signal: AbortSignal.timeout(90_000),
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -783,8 +799,8 @@ Write ONE coherent paragraph describing your reasoning route (readable; do NOT r
     });
 
     if (!upstream.ok) {
-      const errText = await upstream.text().catch(() => '');
-      sseSend(res, { text: '', error: `DashScope error: ${upstream.status} ${errText}` }, 'error');
+      await upstream.body?.cancel();
+      sseSend(res, { text: '', error: `DashScope error: ${upstream.status}` }, 'error');
       sseSend(res, { done: true }, 'done');
       res.end();
       return;
@@ -849,7 +865,7 @@ Write ONE coherent paragraph describing your reasoning route (readable; do NOT r
     sseSend(res, { done: true }, 'done');
     res.end();
   }
-});
+}, true));
 
 /** 裁判：构造与 /api/judge 相同的 messages（含知识库拼接） */
 async function buildJudgeDashScopeMessages(opts: {
@@ -990,7 +1006,7 @@ ${promptEn}
 }
 
 // 裁判判词：非流式一次性返回
-app.post('/api/judge', async (req, res) => {
+app.post('/api/judge', metered('text', async (req, res) => {
   try {
     const apiKey = getDashScopeApiKey();
     const { topic, history, lang } = (req.body ?? {}) as {
@@ -1003,6 +1019,7 @@ app.post('/api/judge', async (req, res) => {
     const { messages } = await buildJudgeDashScopeMessages({ topic, history, lang, kb });
 
     const upstream = await fetch(dashscopeTextGenUrl(), {
+      signal: AbortSignal.timeout(90_000),
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -1021,8 +1038,8 @@ app.post('/api/judge', async (req, res) => {
     });
 
     if (!upstream.ok) {
-      const errText = await upstream.text().catch(() => '');
-      res.status(502).json({ error: `DashScope error: ${upstream.status}`, detail: errText });
+      await upstream.body?.cancel();
+      res.status(502).json({ error: `DashScope error: ${upstream.status}` });
       return;
     }
 
@@ -1032,10 +1049,10 @@ app.post('/api/judge', async (req, res) => {
   } catch (e: any) {
     res.status(500).json({ error: e?.message || 'Unknown error' });
   }
-});
+}, true));
 
 // 裁判判词：流式 SSE（与 /api/judge 相同的提示词与知识库）
-app.post('/api/judge/stream', async (req, res) => {
+app.post('/api/judge/stream', metered('text', async (req, res) => {
   sseHeaders(res);
 
   try {
@@ -1053,6 +1070,7 @@ app.post('/api/judge/stream', async (req, res) => {
     }
 
     const upstream = await fetch(dashscopeTextGenUrl(), {
+      signal: AbortSignal.timeout(90_000),
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -1071,8 +1089,8 @@ app.post('/api/judge/stream', async (req, res) => {
     });
 
     if (!upstream.ok) {
-      const errText = await upstream.text().catch(() => '');
-      sseSend(res, { text: '', error: `DashScope error: ${upstream.status} ${errText}` }, 'error');
+      await upstream.body?.cancel();
+      sseSend(res, { text: '', error: `DashScope error: ${upstream.status}` }, 'error');
       sseSend(res, { done: true }, 'done');
       res.end();
       return;
@@ -1132,7 +1150,7 @@ app.post('/api/judge/stream', async (req, res) => {
     sseSend(res, { done: true }, 'done');
     res.end();
   }
-});
+}, true));
 
 // 语音转写：这里先留接口，避免前端报 CORS；如需阿里语音识别可再接入
 app.post('/api/transcribe', async (_req, res) => {
@@ -1143,12 +1161,6 @@ app.post('/api/transcribe', async (_req, res) => {
 });
 
 // ---- 语音合成 TTS（阿里云 Qwen3-TTS-Flash；按 voice 区分辩手，避免 Instruct 指令把音色拉齐） ----
-const TTS_PATH = '/api/v1/services/aigc/multimodal-generation/generation';
-function dashscopeTtsUrl(): string {
-  const base = globalConfig.dashscopeBaseUrl || 'https://dashscope.aliyuncs.com';
-  return `${base}${TTS_PATH}`;
-}
-
 /** 三位 AI 辩手：voice 为官方「支持的系统音色」表中 voice 列；文档见 https://help.aliyun.com/zh/model-studio/qwen-tts */
 const TTS_VOICE_BY_SPEAKER: Record<string, { voice: string; zhExtra?: string; enExtra?: string }> = {
   a1: { voice: 'Ethan', zhExtra: '男声（晨煦），阳光稳重，语速略快。', enExtra: 'Male voice, warm and steady, slightly fast.' },
@@ -1157,74 +1169,24 @@ const TTS_VOICE_BY_SPEAKER: Record<string, { voice: string; zhExtra?: string; en
 };
 
 app.post('/api/tts', async (req, res) => {
+  const { text, lang, speakerId } = req.body ?? {};
+  if (typeof text !== 'string' || !text.trim() || text.length > 500) {
+    return res.status(400).json({ error: '每句语音需为 1 至 500 个字符' });
+  }
+  const chinese = lang === 'zh-CN' || (lang !== 'en-US' && /[\u4e00-\u9fff]/.test(text));
+  const voice = typeof speakerId === 'string' && Object.hasOwn(TTS_VOICE_BY_SPEAKER, speakerId)
+    ? TTS_VOICE_BY_SPEAKER[speakerId].voice : 'Cherry';
   try {
-    const apiKey = getDashScopeApiKey();
-    const { text, lang, speakerId } = (req.body ?? {}) as {
-      text?: string;
-      lang?: string;
-      speakerId?: string;
-    };
-    if (!text || typeof text !== 'string' || !text.trim()) {
-      res.status(400).json({ error: 'Missing text' });
-      return;
-    }
-    // 与前端辩论语言一致，避免按句检测导致中英文句间切换、听感像换人
-    const isChinese =
-      lang === 'zh-CN' ? true : lang === 'en-US' ? false : /[\u4e00-\u9fff]/.test(text);
-    const languageType = isChinese ? 'Chinese' : 'English';
-    const voiceCfg = speakerId && TTS_VOICE_BY_SPEAKER[speakerId] ? TTS_VOICE_BY_SPEAKER[speakerId] : null;
-    if (!voiceCfg && speakerId) {
-      console.warn(`[TTS] 未知 speakerId=${String(speakerId)}，将使用默认音色 Cherry`);
-    }
-
-    // 使用 Flash 而非 Instruct：Instruct 的 instructions 易把多路音色「拉成」同一种辩论腔；Flash 仅按 voice 合成，区分度更稳。
-    const ttsBody = {
-      model: 'qwen3-tts-flash',
-      input: {
-        text: text.trim().slice(0, 5000),
-        voice: voiceCfg?.voice ?? 'Cherry',
-        language_type: languageType,
-      },
-    };
-
-    const upstream = await fetch(dashscopeTtsUrl(), {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(ttsBody),
-    });
-
-    if (!upstream.ok) {
-      const errText = await upstream.text();
-      res.status(upstream.status).json({ error: `TTS API error: ${errText}` });
-      return;
-    }
-
-    const json = (await upstream.json()) as any;
-    const audioUrl = json?.output?.audio?.url;
-    if (!audioUrl || typeof audioUrl !== 'string') {
-      res.status(502).json({ error: 'TTS response missing audio URL', raw: json });
-      return;
-    }
-
-    const audioResp = await fetch(audioUrl);
-    if (!audioResp.ok) {
-      res.status(502).json({ error: 'Failed to fetch TTS audio' });
-      return;
-    }
-    const contentType = audioResp.headers.get('Content-Type') || 'audio/wav';
-    const audioBuffer = await audioResp.arrayBuffer();
-    res.setHeader('Content-Type', contentType);
-    res.send(Buffer.from(audioBuffer));
-  } catch (e: any) {
-    res.status(500).json({ error: e?.message || 'TTS failed' });
+    const audio = await synthesize(res.locals.username, text.trim(), voice, chinese ? 'Chinese' : 'English');
+    res.type(audio.type).send(audio.body);
+  } catch (err) {
+    if (err instanceof QuotaExceeded) throw err;
+    res.status(502).json({ error: '语音服务暂不可用' });
   }
 });
 
 // ---- Free Debate: auto choose human target for AI attack ----
-app.post('/api/free-debate/choose-target', async (req, res) => {
+app.post('/api/free-debate/choose-target', metered('text', async (req, res) => {
   try {
     const apiKey = getDashScopeApiKey();
     const { topic, history, candidates, attackerName, lang } = (req.body ?? {}) as {
@@ -1284,6 +1246,7 @@ Output STRICT JSON only (no Markdown, no extra text):
 `.trim();
 
     const upstream = await fetch(dashscopeTextGenUrl(), {
+      signal: AbortSignal.timeout(90_000),
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -1305,8 +1268,8 @@ Output STRICT JSON only (no Markdown, no extra text):
     });
 
     if (!upstream.ok) {
-      const errText = await upstream.text().catch(() => '');
-      res.status(502).json({ ok: false, error: `DashScope error: ${upstream.status}`, detail: errText });
+      await upstream.body?.cancel();
+      res.status(502).json({ ok: false, error: `DashScope error: ${upstream.status}` });
       return;
     }
 
@@ -1338,11 +1301,23 @@ Output STRICT JSON only (no Markdown, no extra text):
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || 'choose_target_failed' });
   }
+}));
+
+app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(err);
+  if (err instanceof QuotaExceeded) {
+    return res.set('Retry-After', String(err.retry)).status(429).json({ error: err.message });
+  }
+  if (err.status === 413 || err.status === 400) return res.status(err.status).json({ error: '请求格式或大小不符合要求' });
+  console.error('[server] 请求失败', err.code || err.name);
+  res.status(500).json({ error: '服务暂不可用' });
 });
 
-app.listen(PORT, () => {
-  // eslint-disable-next-line no-console
-  console.log(`[server] listening on http://localhost:${PORT}`);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  installIpv4Dispatcher();
+  app.listen(PORT, '127.0.0.1', () => {
+    console.log('[server] listening on http://127.0.0.1:' + PORT);
+  });
+}
 
 

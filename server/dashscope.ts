@@ -34,6 +34,7 @@ export function makeTextGenerationRequestBody(opts: DashScopeChatOptions) {
       messages: opts.messages,
     },
     parameters: {
+      max_tokens: 2048,
       result_format: 'message',
       incremental_output: Boolean(opts.stream),
       temperature: opts.temperature ?? 0.8,

@@ -19,6 +19,10 @@ dist-ssr
 
 # Local secret overrides (do NOT commit)
 server/secrets.json
+server/private/
+*.sqlite
+*.sqlite-*
+debate-release.tar.gz
 
 # Editor directories and files
 .vscode/*

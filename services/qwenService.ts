@@ -51,7 +51,7 @@ export async function generateDebateResponseStream(
     };
   }
 ) {
-  const resp = await fetch("/api/debate/stream", {
+  const resp = await apiFetch("/api/debate/stream", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -68,6 +68,10 @@ export async function generateDebateResponseStream(
   });
 
   if (!resp.ok) {
+    if (resp.status === 429 || resp.status === 413) {
+      const data = await resp.json().catch(() => null);
+      throw new Error(data?.error || '请求受限，请稍后再试');
+    }
     const detail = await resp.text().catch(() => "");
     throw new Error(`API error: ${resp.status} ${detail}`);
   }
@@ -88,7 +92,7 @@ export async function generateJudgeVerdict(
   lang: 'zh-CN' | 'en-US' | 'auto',
   kb?: { enabled?: boolean; selectedDocIds?: string[]; topK?: number }
 ) {
-  const resp = await fetch("/api/judge", {
+  const resp = await apiFetch("/api/judge", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -112,7 +116,7 @@ export async function* generateJudgeVerdictStream(
   lang: 'zh-CN' | 'en-US' | 'auto',
   kb?: { enabled?: boolean; selectedDocIds?: string[]; topK?: number; debug?: boolean }
 ): AsyncGenerator<StreamChunk> {
-  const resp = await fetch("/api/judge/stream", {
+  const resp = await apiFetch("/api/judge/stream", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -136,98 +140,92 @@ export async function transcribeAudio(_base64Audio: string, _mimeType: string): 
   return "";
 }
 
-/** 仅当 /api/tts 不存在(404) 时置位，避免反复打无效请求；429/限流不应锁死整页 */
-let ttsRouteMissing = false;
-let ttsLoggedRouteMissing = false;
-let ttsLogged429Hint = false;
-
-/** 同时进行的合成请求数；过大易触发 DashScope 429，且与多句预取叠加会放大限流 */
 const TTS_MAX_CONCURRENT = 2;
+const TTS_CLIENT_MAX_ATTEMPTS = 3;
+const TTS_CLIENT_TIMEOUT_MS = 30_000;
 let ttsInFlight = 0;
-const ttsWaitQueue: Array<() => void> = [];
+type TtsWaiter = {
+  signal: AbortSignal;
+  resolve: (acquired: boolean) => void;
+  settled: boolean;
+  onAbort?: () => void;
+};
+const ttsWaitQueue: TtsWaiter[] = [];
 
-function acquireTtsSlot(): Promise<void> {
+function pumpTtsSlots() {
+  while (ttsInFlight < TTS_MAX_CONCURRENT && ttsWaitQueue.length > 0) {
+    const waiter = ttsWaitQueue.shift()!;
+    if (waiter.settled || waiter.signal.aborted) continue;
+    waiter.settled = true;
+    if (waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort);
+    ttsInFlight += 1;
+    waiter.resolve(true);
+  }
+}
+
+function acquireTtsSlot(signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
   if (ttsInFlight < TTS_MAX_CONCURRENT) {
     ttsInFlight += 1;
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
-  return new Promise<void>((resolve) => {
-    ttsWaitQueue.push(() => {
-      ttsInFlight += 1;
-      resolve();
-    });
+  return new Promise(resolve => {
+    const waiter: TtsWaiter = { signal, resolve, settled: false };
+    waiter.onAbort = () => {
+      if (waiter.settled) return;
+      waiter.settled = true;
+      const index = ttsWaitQueue.indexOf(waiter);
+      if (index >= 0) ttsWaitQueue.splice(index, 1);
+      resolve(false);
+    };
+    signal.addEventListener('abort', waiter.onAbort, { once: true });
+    ttsWaitQueue.push(waiter);
   });
 }
 
 function releaseTtsSlot() {
-  ttsInFlight -= 1;
-  const next = ttsWaitQueue.shift();
-  if (next) next();
+  ttsInFlight = Math.max(0, ttsInFlight - 1);
+  pumpTtsSlots();
 }
 
 function delay(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-/** 阿里云 Qwen3-TTS；返回 Blob URL，用完后需 revokeObjectURL。失败返回 null，由界面回退浏览器 TTS。 */
+function retryableTtsStatus(status: number) {
+  return status === 429 || (status >= 500 && status < 600);
+}
+
+// 每句最多请求三轮。预取保存 Blob，真正播放时才分配并回收对象 URL。
 export async function synthesizeSpeech(
   text: string,
   lang: 'zh-CN' | 'en-US',
-  opts?: { speakerId?: string },
-): Promise<string | null> {
-  if (ttsRouteMissing) return null;
-  await acquireTtsSlot();
+  opts: { speakerId?: string; signal: AbortSignal },
+): Promise<Blob | null> {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 500 || opts.signal.aborted) return null;
+  const acquired = await acquireTtsSlot(opts.signal);
+  if (!acquired) return null;
   try {
-    const trimmed = text.trim();
-    if (!trimmed) return null;
-
-    const maxAttempts = 10;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      // 必须显式带上 speakerId 键：JSON.stringify 会省略值为 undefined 的字段，服务端会当成未传而全部用 Cherry
-      const resp = await fetch('/api/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: trimmed,
-          lang,
-          speakerId: typeof opts?.speakerId === 'string' ? opts.speakerId : null,
-        }),
-      });
-
-      if (resp.ok) {
-        const blob = await resp.blob();
-        return URL.createObjectURL(blob);
+    for (let attempt = 0; attempt < TTS_CLIENT_MAX_ATTEMPTS; attempt += 1) {
+      if (opts.signal.aborted) return null;
+      let status = 0;
+      try {
+        const response = await apiFetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: trimmed, lang, speakerId: opts.speakerId ?? null }),
+          signal: AbortSignal.any([opts.signal, AbortSignal.timeout(TTS_CLIENT_TIMEOUT_MS)]),
+        });
+        status = response.status;
+        if (response.ok) return await response.blob();
+        if (!retryableTtsStatus(response.status) || attempt === TTS_CLIENT_MAX_ATTEMPTS - 1) return null;
+      } catch {
+        if (opts.signal.aborted || attempt === TTS_CLIENT_MAX_ATTEMPTS - 1) return null;
       }
-
-      if (resp.status === 404) {
-        ttsRouteMissing = true;
-        if (!ttsLoggedRouteMissing) {
-          ttsLoggedRouteMissing = true;
-          console.warn('[TTS] /api/tts 不存在 (404)，已改用浏览器朗读');
-        }
-        return null;
-      }
-
-      const retryable = resp.status === 429 || (resp.status >= 500 && resp.status < 600);
-      if (retryable && attempt < maxAttempts - 1) {
-        const backoff =
-          resp.status === 429 ? 500 * 2 ** attempt + Math.random() * 200 : 400 + attempt * 300;
-        if (resp.status === 429 && !ttsLogged429Hint) {
-          ttsLogged429Hint = true;
-          console.warn(
-            `[TTS] 接口限流 (429)，将自动退避重试（最多 ${maxAttempts} 次/句）；并发上限 ${TTS_MAX_CONCURRENT}`,
-          );
-        }
-        await delay(backoff);
-        continue;
-      }
-
-      console.warn(`[TTS] /api/tts 失败 HTTP ${resp.status}，本句改用浏览器朗读`);
-      return null;
+      const backoff = status === 429 ? 500 * 2 ** attempt + Math.random() * 200 : 400 + attempt * 300;
+      await delay(backoff);
     }
-    return null;
-  } catch (e) {
-    console.warn('[TTS] 请求异常，本句改用浏览器朗读', e);
     return null;
   } finally {
     releaseTtsSlot();
@@ -235,3 +233,4 @@ export async function synthesizeSpeech(
 }
 
 
+import { apiFetch } from './api';

@@ -74,6 +74,7 @@ ${opts.userQuestion}`;
   ];
 
   const upstream = await fetch(dashscopeTextGenUrl(), {
+    signal: AbortSignal.timeout(30_000),
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiKey}`,

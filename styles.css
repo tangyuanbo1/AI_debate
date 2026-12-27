@@ -1,0 +1,9 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body { background-color: #0f172a; }
+.login-page {
+  background: radial-gradient(ellipse at 20% 0%, #19325c, transparent 56%),
+              radial-gradient(ellipse at 90% 100%, #272046, transparent 50%), #0b1220;
+}

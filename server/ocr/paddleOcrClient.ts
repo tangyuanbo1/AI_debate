@@ -36,6 +36,7 @@ export async function startOcrJobWithPdfBuffer(opts: { filename: string; pdf: Bu
   form.append('optionalPayload', JSON.stringify(config.paddleOcr.optionalPayload));
 
   const resp = await fetch(jobUrl, {
+    signal: AbortSignal.timeout(90_000),
     method: 'POST',
     headers: authHeaders(),
     body: form,

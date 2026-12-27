@@ -1,0 +1,27 @@
+[Unit]
+Description=EVOVA ClassMate Debate API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=debate
+Group=debate
+WorkingDirectory=/opt/debate
+Environment=NODE_ENV=production
+Environment=DEBATE_PRIVATE_DIR=/var/lib/debate/private
+Environment=DEBATE_DATA_DIR=/var/lib/debate/data
+Environment=DEBATE_SECRETS_FILE=/etc/debate/secrets.json
+EnvironmentFile=/etc/debate/debate.env
+ExecStart=/usr/bin/node /opt/debate/server/dist/index.js
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/debate
+
+[Install]
+WantedBy=multi-user.target
