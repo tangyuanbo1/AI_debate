@@ -1163,9 +1163,9 @@ app.post('/api/transcribe', async (_req, res) => {
 // ---- 语音合成 TTS（阿里云 Qwen3-TTS-Flash；按 voice 区分辩手，避免 Instruct 指令把音色拉齐） ----
 /** 三位 AI 辩手：voice 为官方「支持的系统音色」表中 voice 列；文档见 https://help.aliyun.com/zh/model-studio/qwen-tts */
 const TTS_VOICE_BY_SPEAKER: Record<string, { voice: string; zhExtra?: string; enExtra?: string }> = {
-  a1: { voice: 'Ethan', zhExtra: '男声（晨煦），阳光稳重，语速略快。', enExtra: 'Male voice, warm and steady, slightly fast.' },
-  a2: { voice: 'Cherry', zhExtra: '女声（芊悦），阳光清晰。', enExtra: 'Female voice, bright and clear.' },
-  a3: { voice: 'Chelsie', zhExtra: '女声（千雪），与芊悦风格区分明显。', enExtra: 'Female voice, distinct character from Cherry.' },
+  a1: { voice: 'Ryan', zhExtra: '男声，节奏感强，戏剧张力明显。', enExtra: 'Male voice with strong rhythm and dramatic energy.' },
+  a2: { voice: 'Serena', zhExtra: '女声，温柔清晰，听感自然。', enExtra: 'Female voice, gentle, clear, and natural.' },
+  a3: { voice: 'Moon', zhExtra: '男声，率性利落，与其他辩手区分明显。', enExtra: 'Male voice, stylish and distinct from the other speakers.' },
 };
 
 app.post('/api/tts', async (req, res) => {
@@ -1175,7 +1175,7 @@ app.post('/api/tts', async (req, res) => {
   }
   const chinese = lang === 'zh-CN' || (lang !== 'en-US' && /[\u4e00-\u9fff]/.test(text));
   const voice = typeof speakerId === 'string' && Object.hasOwn(TTS_VOICE_BY_SPEAKER, speakerId)
-    ? TTS_VOICE_BY_SPEAKER[speakerId].voice : 'Cherry';
+    ? TTS_VOICE_BY_SPEAKER[speakerId].voice : 'Ryan';
   try {
     const audio = await synthesize(res.locals.username, text.trim(), voice, chinese ? 'Chinese' : 'English');
     res.type(audio.type).send(audio.body);

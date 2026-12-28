@@ -518,8 +518,8 @@ const App: React.FC = () => {
   const ttsPrefetchRef = useRef<Map<number, Promise<Blob | null>>>(new Map());
   const ttsCancelledRef = useRef<boolean>(false);
   /** 服务端已要求略快语速；播放时再微调，过大易变调 */
-  const apiTtsPlaybackRate = 1.12;
-  const browserTtsUtteranceRate = 1.08;
+  const apiTtsPlaybackRate = 1.20;
+  const browserTtsUtteranceRate = 1.15;
   const ttsPausedRef = useRef<{ argId: string; sentences: string[]; nextToPlay: number; speakerId?: string } | null>(null);
   const ttsBrowserPlayRef = useRef<{ argId: string; sentences: string[]; nextToPlay: number; speakerId?: string } | null>(null);
   /** 本轮 TTS 全部播完后执行（如结构化回合再 +1 轮到学生） */
