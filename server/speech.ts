@@ -61,9 +61,20 @@ async function generate(payload: string): Promise<Audio> {
   if (url.protocol !== 'https:') throw new TtsError('Invalid audio URL', false);
   let audio: Response;
   try {
-    audio = await fetch(url, { signal: AbortSignal.timeout(TTS_HOP_TIMEOUT_MS), redirect: 'error' });
+    // DashScope 的签名音频地址可能再跳转一次。初始地址和最终地址都必须保持 HTTPS。
+    audio = await fetch(url, { signal: AbortSignal.timeout(TTS_HOP_TIMEOUT_MS), redirect: 'follow' });
   } catch {
     throw new TtsError('Audio download failed', true);
+  }
+  try {
+    if (audio.url && new URL(audio.url).protocol !== 'https:') {
+      await audio.body?.cancel();
+      throw new TtsError('Audio download failed', false);
+    }
+  } catch (error) {
+    if (error instanceof TtsError) throw error;
+    await audio.body?.cancel();
+    throw new TtsError('Audio download failed', false);
   }
   if (!audio.ok || !audio.body) {
     await audio.body?.cancel();

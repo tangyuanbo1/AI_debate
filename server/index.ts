@@ -1181,6 +1181,7 @@ app.post('/api/tts', async (req, res) => {
     res.type(audio.type).send(audio.body);
   } catch (err) {
     if (err instanceof QuotaExceeded) throw err;
+    console.warn('[TTS] synthesis failed', err instanceof Error ? err.message : 'unknown error');
     res.status(502).json({ error: '语音服务暂不可用' });
   }
 });
